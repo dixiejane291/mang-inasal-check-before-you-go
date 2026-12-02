@@ -12,123 +12,279 @@ if (strtolower($_SESSION['role'] ?? '') !== 'admin') {
     exit("Access denied. Please log in using an administrator account.");
 }
 
+// Original database connection preserved.
 $conn = new mysqli("localhost", "root", "", "mang_inasal_db");
 
 if ($conn->connect_error) {
-    die("Database connection failed.");
+    error_log("Manage products database connection failed: " . $conn->connect_error);
+    die("Unable to connect to the database. Please try again later.");
 }
 
 $conn->set_charset("utf8mb4");
+date_default_timezone_set('Asia/Manila');
 
-$message = "";
-$messageType = "";
+// Secure output helper.
+function e($value) {
+    return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+}
 
-if ($_SERVER["REQUEST_METHOD"] === "POST") {
-    $action = $_POST['action'] ?? '';
+// CSRF protection.
+if (empty($_SESSION['products_csrf_token'])) {
+    $_SESSION['products_csrf_token'] = bin2hex(random_bytes(32));
+}
 
-    if ($action === 'add') {
-        $product_name = trim($_POST['product_name'] ?? '');
-        $price = filter_var($_POST['price'] ?? '', FILTER_VALIDATE_FLOAT);
-        $stock_quantity = filter_var($_POST['stock_quantity'] ?? '', FILTER_VALIDATE_INT);
+$csrfToken = $_SESSION['products_csrf_token'];
 
-        if (
-            $product_name === '' ||
-            strlen($product_name) > 100 ||
-            $price === false ||
-            $price < 0 ||
-            $stock_quantity === false ||
-            $stock_quantity < 0
-        ) {
-            $message = "Please enter a valid product name, price, and stock quantity.";
-            $messageType = "error";
-        } else {
-            try {
-                $conn->begin_transaction();
-                $stmt = $conn->prepare("INSERT INTO products (product_name, price, availability) VALUES (?, ?, ?)");
-                $availability = $stock_quantity > 0 ? 'available' : 'unavailable';
-                $stmt->bind_param("sds", $product_name, $price, $availability);
-                $stmt->execute();
-                $productId = (int)$conn->insert_id;
-                $stmt->close();
+$message = '';
+$messageType = '';
 
-                $stockStmt = $conn->prepare("INSERT INTO inventory (product_id, stock_quantity) VALUES (?, ?)");
-                $stockStmt->bind_param("ii", $productId, $stock_quantity);
-                $stockStmt->execute();
-                $stockStmt->close();
-                $conn->commit();
-                header("Location: manage_products.php?success=added");
-                exit();
-            } catch (Throwable $e) {
-                $conn->rollback();
-                error_log("Add product error: " . $e->getMessage());
-                $message = "Unable to add the product and its stock.";
+// Handle product actions.
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+
+    $submittedToken = $_POST['csrf_token'] ?? '';
+
+    if (
+        !is_string($submittedToken) ||
+        !hash_equals($csrfToken, $submittedToken)
+    ) {
+        $message = "Invalid request. Please refresh the page and try again.";
+        $messageType = "error";
+
+    } else {
+
+        $action = $_POST['action'] ?? '';
+
+        // ADD PRODUCT
+        if ($action === 'add') {
+
+            $productName = trim($_POST['product_name'] ?? '');
+            $price = filter_var($_POST['price'] ?? '', FILTER_VALIDATE_FLOAT);
+            $stockQuantity = filter_var(
+                $_POST['stock_quantity'] ?? '',
+                FILTER_VALIDATE_INT
+            );
+
+            if (
+                $productName === '' ||
+                strlen($productName) > 100 ||
+                $price === false ||
+                !is_finite((float) $price) ||
+                $price < 0 ||
+                $stockQuantity === false ||
+                $stockQuantity < 0
+            ) {
+                $message = "Please enter a valid product name, price, and stock quantity.";
                 $messageType = "error";
+
+            } else {
+
+                try {
+                    $conn->begin_transaction();
+
+                    $availability = $stockQuantity > 0
+                        ? 'Available'
+                        : 'Unavailable';
+
+                    $stmt = $conn->prepare(
+                        "INSERT INTO products
+                         (product_name, price, availability)
+                         VALUES (?, ?, ?)"
+                    );
+
+                    $stmt->bind_param(
+                        "sds",
+                        $productName,
+                        $price,
+                        $availability
+                    );
+
+                    $stmt->execute();
+
+                    $productId = (int) $conn->insert_id;
+
+                    $stmt->close();
+
+                    $stockStmt = $conn->prepare(
+                        "INSERT INTO inventory
+                         (product_id, stock_quantity)
+                         VALUES (?, ?)"
+                    );
+
+                    $stockStmt->bind_param(
+                        "ii",
+                        $productId,
+                        $stockQuantity
+                    );
+
+                    $stockStmt->execute();
+                    $stockStmt->close();
+
+                    $conn->commit();
+
+                    $_SESSION['products_flash'] = [
+                        'message' => 'Product added successfully!',
+                        'type' => 'success'
+                    ];
+
+                    header("Location: manage_products.php");
+                    exit();
+
+                } catch (Throwable $e) {
+
+                    $conn->rollback();
+
+                    error_log("Add product error: " . $e->getMessage());
+
+                    $message = "Unable to add the product and its stock.";
+                    $messageType = "error";
+                }
             }
-        }
-    }
 
-    if ($action === 'update') {
-        $product_id = (int) ($_POST['product_id'] ?? 0);
-        $product_name = trim($_POST['product_name'] ?? '');
-        $price = filter_var($_POST['price'] ?? '', FILTER_VALIDATE_FLOAT);
-        $stock_quantity = filter_var($_POST['stock_quantity'] ?? '', FILTER_VALIDATE_INT);
+        // UPDATE PRODUCT
+        } elseif ($action === 'update') {
 
-        if (
-            $product_id < 1 ||
-            $product_name === '' ||
-            strlen($product_name) > 100 ||
-            $price === false ||
-            $price < 0 ||
-            $stock_quantity === false ||
-            $stock_quantity < 0
-        ) {
-            $message = "Please enter valid product details and stock quantity.";
-            $messageType = "error";
-        } else {
-            try {
-                $conn->begin_transaction();
-                $availability = $stock_quantity > 0 ? 'available' : 'unavailable';
-                $stmt = $conn->prepare("UPDATE products SET product_name = ?, price = ?, availability = ? WHERE id = ?");
-                $stmt->bind_param("sdsi", $product_name, $price, $availability, $product_id);
-                $stmt->execute();
-                $stmt->close();
+            $productId = filter_var(
+                $_POST['product_id'] ?? '',
+                FILTER_VALIDATE_INT
+            );
 
-                $stockStmt = $conn->prepare("INSERT INTO inventory (product_id, stock_quantity) VALUES (?, ?) ON DUPLICATE KEY UPDATE stock_quantity = VALUES(stock_quantity)");
-                $stockStmt->bind_param("ii", $product_id, $stock_quantity);
-                $stockStmt->execute();
-                $stockStmt->close();
-                $conn->commit();
-                header("Location: manage_products.php?success=updated");
-                exit();
-            } catch (Throwable $e) {
-                $conn->rollback();
-                error_log("Update product error: " . $e->getMessage());
-                $message = "Unable to update the product and its stock.";
+            $productName = trim($_POST['product_name'] ?? '');
+            $price = filter_var($_POST['price'] ?? '', FILTER_VALIDATE_FLOAT);
+            $stockQuantity = filter_var(
+                $_POST['stock_quantity'] ?? '',
+                FILTER_VALIDATE_INT
+            );
+
+            if (
+                $productId === false ||
+                $productId < 1 ||
+                $productName === '' ||
+                strlen($productName) > 100 ||
+                $price === false ||
+                !is_finite((float) $price) ||
+                $price < 0 ||
+                $stockQuantity === false ||
+                $stockQuantity < 0
+            ) {
+                $message = "Please enter valid product details and stock quantity.";
                 $messageType = "error";
+
+            } else {
+
+                try {
+                    $conn->begin_transaction();
+
+                    // Confirm that the product exists.
+                    $checkStmt = $conn->prepare(
+                        "SELECT id FROM products WHERE id = ? FOR UPDATE"
+                    );
+
+                    $checkStmt->bind_param("i", $productId);
+                    $checkStmt->execute();
+
+                    $checkResult = $checkStmt->get_result();
+                    $productExists = $checkResult->num_rows > 0;
+
+                    $checkStmt->close();
+
+                    if (!$productExists) {
+                        throw new RuntimeException("Product does not exist.");
+                    }
+
+                    // Automatically synchronize availability with stock.
+                    $availability = $stockQuantity > 0
+                        ? 'Available'
+                        : 'Unavailable';
+
+                    $stmt = $conn->prepare(
+                        "UPDATE products
+                         SET product_name = ?,
+                             price = ?,
+                             availability = ?
+                         WHERE id = ?"
+                    );
+
+                    $stmt->bind_param(
+                        "sdsi",
+                        $productName,
+                        $price,
+                        $availability,
+                        $productId
+                    );
+
+                    $stmt->execute();
+                    $stmt->close();
+
+                    // Update existing inventory or create its record.
+                    $stockStmt = $conn->prepare(
+                        "INSERT INTO inventory
+                         (product_id, stock_quantity)
+                         VALUES (?, ?)
+                         ON DUPLICATE KEY UPDATE
+                         stock_quantity = VALUES(stock_quantity)"
+                    );
+
+                    $stockStmt->bind_param(
+                        "ii",
+                        $productId,
+                        $stockQuantity
+                    );
+
+                    $stockStmt->execute();
+                    $stockStmt->close();
+
+                    $conn->commit();
+
+                    $_SESSION['products_flash'] = [
+                        'message' => 'Product updated successfully!',
+                        'type' => 'success'
+                    ];
+
+                    header("Location: manage_products.php");
+                    exit();
+
+                } catch (Throwable $e) {
+
+                    $conn->rollback();
+
+                    error_log("Update product error: " . $e->getMessage());
+
+                    $message = "Unable to update the product and its stock.";
+                    $messageType = "error";
+                }
             }
+
+        } else {
+            $message = "Invalid product action.";
+            $messageType = "error";
         }
     }
 }
 
-if (isset($_GET['success'])) {
-    if ($_GET['success'] === 'added') {
-        $message = "Product added successfully!";
-        $messageType = "success";
-    } elseif ($_GET['success'] === 'updated') {
-        $message = "Product updated successfully!";
-        $messageType = "success";
-    }
+// Display one-time messages.
+if (isset($_SESSION['products_flash'])) {
+    $message = $_SESSION['products_flash']['message'];
+    $messageType = $_SESSION['products_flash']['type'];
+
+    unset($_SESSION['products_flash']);
 }
 
+// Load products and stock quantities.
 $products = $conn->query(
-    "SELECT p.id, p.product_name, p.price, p.availability, COALESCE(i.stock_quantity, 0) AS stock_quantity
+    "SELECT
+        p.id,
+        p.product_name,
+        p.price,
+        p.availability,
+        COALESCE(i.stock_quantity, 0) AS stock_quantity
      FROM products p
      LEFT JOIN inventory i ON i.product_id = p.id
      ORDER BY p.id DESC"
 );
 
 if (!$products) {
-    die("Unable to load products.");
+    error_log("Unable to load products: " . $conn->error);
+    die("Unable to load products. Please try again later.");
 }
 
 $conn->close();
@@ -139,6 +295,7 @@ $conn->close();
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
     <title>Manage Products | Mang Inasal</title>
 
     <style>
@@ -247,10 +404,15 @@ $conn->close();
             margin-bottom: 20px;
         }
 
+        .back-link:hover {
+            background: #1d642d;
+        }
+
         .message {
             padding: 12px;
             border-radius: 6px;
             margin-bottom: 20px;
+            line-height: 1.5;
         }
 
         .success {
@@ -285,7 +447,7 @@ $conn->close();
             color: #1d642d;
         }
 
-        td input, td select {
+        td input {
             min-width: 110px;
         }
 
@@ -299,6 +461,11 @@ $conn->close();
             font-weight: bold;
         }
 
+        .stock-zero {
+            color: #c62828;
+            font-weight: bold;
+        }
+
         @media (max-width: 700px) {
             .form-grid {
                 grid-template-columns: 1fr;
@@ -306,6 +473,10 @@ $conn->close();
 
             .panel {
                 padding: 16px;
+            }
+
+            header h1 {
+                font-size: 19px;
             }
         }
     </style>
@@ -315,6 +486,7 @@ $conn->close();
 
 <header>
     <img src="mang-inasal-logo.png" alt="Mang Inasal Logo">
+
     <div>
         <h1>Manage Products</h1>
         <p>Check Before You Go</p>
@@ -328,20 +500,31 @@ $conn->close();
     </a>
 
     <?php if ($message !== ''): ?>
-        <div class="message <?= htmlspecialchars($messageType) ?>">
-            <?= htmlspecialchars($message) ?>
+        <div class="message <?= e($messageType) ?>">
+            <?= e($message) ?>
         </div>
     <?php endif; ?>
 
+    <!-- ADD NEW PRODUCT -->
     <section class="panel">
+
         <h2>Add New Product</h2>
 
         <form method="POST" action="manage_products.php">
+
             <input type="hidden" name="action" value="add">
 
+            <input
+                type="hidden"
+                name="csrf_token"
+                value="<?= e($csrfToken) ?>"
+            >
+
             <div class="form-grid">
+
                 <div>
                     <label for="product_name">Product Name</label>
+
                     <input
                         type="text"
                         id="product_name"
@@ -353,6 +536,7 @@ $conn->close();
 
                 <div>
                     <label for="price">Price (₱)</label>
+
                     <input
                         type="number"
                         id="price"
@@ -365,20 +549,42 @@ $conn->close();
 
                 <div>
                     <label for="stock_quantity">Stock Quantity</label>
-                    <input type="number" id="stock_quantity" name="stock_quantity" min="0" step="1" value="0" required>
+
+                    <input
+                        type="number"
+                        id="stock_quantity"
+                        name="stock_quantity"
+                        min="0"
+                        step="1"
+                        value="0"
+                        required
+                    >
                 </div>
+
             </div>
 
-            <button class="primary" type="submit">Add Product</button>
+            <button class="primary" type="submit">
+                Add Product
+            </button>
+
         </form>
+
     </section>
 
+    <!-- PRODUCT LIST -->
     <section class="panel">
+
         <h2>Product List</h2>
-        <p>Update product details and stock quantity. Availability updates automatically based on stock.</p>
+
+        <p>
+            Update product details and stock quantity.
+            Availability updates automatically based on stock.
+        </p>
 
         <div class="table-wrap">
+
             <table>
+
                 <thead>
                     <tr>
                         <th>ID</th>
@@ -391,67 +597,132 @@ $conn->close();
                 </thead>
 
                 <tbody>
+
                 <?php if ($products->num_rows > 0): ?>
+
                     <?php while ($product = $products->fetch_assoc()): ?>
+
+                        <?php
+                            $productId = (int) $product['id'];
+                            $stockQuantity = (int) $product['stock_quantity'];
+                            $isAvailable = $stockQuantity > 0;
+                            $formId = 'update-product-' . $productId;
+                        ?>
+
                         <tr>
-                            <form method="POST" action="manage_products.php">
-                                <input type="hidden" name="action" value="update">
+
+                            <td>
+                                <form
+                                    id="<?= e($formId) ?>"
+                                    method="POST"
+                                    action="manage_products.php"
+                                ></form>
+
                                 <input
                                     type="hidden"
-                                    name="product_id"
-                                    value="<?= (int) $product['id'] ?>"
+                                    form="<?= e($formId) ?>"
+                                    name="action"
+                                    value="update"
                                 >
 
-                                <td><?= (int) $product['id'] ?></td>
+                                <input
+                                    type="hidden"
+                                    form="<?= e($formId) ?>"
+                                    name="csrf_token"
+                                    value="<?= e($csrfToken) ?>"
+                                >
 
-                                <td>
-                                    <input
-                                        type="text"
-                                        name="product_name"
-                                        maxlength="100"
-                                        value="<?= htmlspecialchars($product['product_name']) ?>"
-                                        required
-                                    >
-                                </td>
+                                <input
+                                    type="hidden"
+                                    form="<?= e($formId) ?>"
+                                    name="product_id"
+                                    value="<?= $productId ?>"
+                                >
 
-                                <td>
-                                    <input
-                                        type="number"
-                                        name="price"
-                                        min="0"
-                                        step="0.01"
-                                        value="<?= htmlspecialchars((string) $product['price']) ?>"
-                                        required
-                                    >
-                                </td>
+                                <?= $productId ?>
+                            </td>
 
-                                <td>
-                                    <input type="number" name="stock_quantity" min="0" step="1" value="<?= (int)$product['stock_quantity'] ?>" required>
-                                </td>
-                                <td>
-                                    <?php if ((int)$product['stock_quantity'] > 0): ?>
-                                        <span class="status-available">AVAILABLE</span>
-                                    <?php else: ?>
-                                        <span class="status-unavailable">SOLD OUT</span>
-                                    <?php endif; ?>
-                                </td>
+                            <td>
+                                <input
+                                    type="text"
+                                    form="<?= e($formId) ?>"
+                                    name="product_name"
+                                    maxlength="100"
+                                    value="<?= e($product['product_name']) ?>"
+                                    required
+                                >
+                            </td>
 
-                                <td>
-                                    <button class="primary" type="submit">
-                                        Save Changes
-                                    </button>
-                                </td>
-                            </form>
+                            <td>
+                                <input
+                                    type="number"
+                                    form="<?= e($formId) ?>"
+                                    name="price"
+                                    min="0"
+                                    step="0.01"
+                                    value="<?= e($product['price']) ?>"
+                                    required
+                                >
+                            </td>
+
+                            <td>
+                                <input
+                                    type="number"
+                                    form="<?= e($formId) ?>"
+                                    name="stock_quantity"
+                                    min="0"
+                                    step="1"
+                                    value="<?= $stockQuantity ?>"
+                                    required
+                                >
+                            </td>
+
+                            <td>
+                                <?php if ($isAvailable): ?>
+
+                                    <span class="status-available">
+                                        AVAILABLE
+                                    </span>
+
+                                <?php else: ?>
+
+                                    <span class="status-unavailable">
+                                        SOLD OUT
+                                    </span>
+
+                                <?php endif; ?>
+                            </td>
+
+                            <td>
+                                <button
+                                    class="primary"
+                                    type="submit"
+                                    form="<?= e($formId) ?>"
+                                >
+                                    Save Changes
+                                </button>
+                            </td>
+
                         </tr>
+
                     <?php endwhile; ?>
+
                 <?php else: ?>
+
                     <tr>
-                        <td colspan="6">No products have been added yet.</td>
+                        <td colspan="6">
+                            No products have been added yet.
+                        </td>
                     </tr>
+
                 <?php endif; ?>
+
                 </tbody>
+
             </table>
+
         </div>
+
     </section>
 
 </main>

@@ -13,13 +13,31 @@ if (strtolower($_SESSION['role'] ?? '') !== 'admin') {
     exit("Access denied. Please log in using an administrator account.");
 }
 
+// Original database connection preserved.
 $conn = new mysqli("localhost", "root", "", "mang_inasal_db");
 
 if ($conn->connect_error) {
-    die("Database connection failed.");
+    error_log("Admin database connection failed: " . $conn->connect_error);
+    die("Unable to connect to the database. Please try again later.");
 }
 
 $conn->set_charset("utf8mb4");
+
+date_default_timezone_set('Asia/Manila');
+
+// Secure output helper.
+function e($value) {
+    return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+}
+
+// CSRF protection token.
+if (empty($_SESSION['admin_csrf_token'])) {
+    $_SESSION['admin_csrf_token'] = bin2hex(random_bytes(32));
+}
+
+$csrfToken = $_SESSION['admin_csrf_token'];
+
+$adminName = $_SESSION['full_name'] ?? 'Administrator';
 
 // PICKUP QUEUE MANAGEMENT
 $queueMessage = '';
@@ -29,34 +47,45 @@ if (
     $_SERVER['REQUEST_METHOD'] === 'POST'
     && isset($_POST['save_queue_mode'])
 ) {
-    $newMode = $_POST['queue_mode'] ?? '';
+    $submittedToken = $_POST['csrf_token'] ?? '';
 
-    if (in_array($newMode, $allowedQueueModes, true)) {
-        $stmt = $conn->prepare(
-            "UPDATE pickup_queue_settings
-             SET queue_mode = ?
-             WHERE id = 1"
-        );
+    if (
+        !is_string($submittedToken)
+        || !hash_equals($csrfToken, $submittedToken)
+    ) {
+        $queueMessage = 'Invalid request. Please refresh the page and try again.';
+    } else {
+        $newMode = $_POST['queue_mode'] ?? '';
 
-        if ($stmt) {
-            $stmt->bind_param("s", $newMode);
+        if (in_array($newMode, $allowedQueueModes, true)) {
+            $stmt = $conn->prepare(
+                "UPDATE pickup_queue_settings
+                 SET queue_mode = ?
+                 WHERE id = 1"
+            );
 
-            if ($stmt->execute() && $stmt->affected_rows >= 0) {
-                $queueMessage = 'Pickup queue mode saved.';
+            if ($stmt) {
+                $stmt->bind_param("s", $newMode);
+
+                if ($stmt->execute()) {
+                    $queueMessage = 'Pickup queue mode saved.';
+                } else {
+                    error_log("Queue update failed: " . $stmt->error);
+                    $queueMessage = 'Unable to save the pickup queue mode.';
+                }
+
+                $stmt->close();
             } else {
+                error_log("Queue statement preparation failed: " . $conn->error);
                 $queueMessage = 'Unable to save the pickup queue mode.';
             }
-
-            $stmt->close();
         } else {
-            $queueMessage = 'Unable to prepare the queue update.';
+            $queueMessage = 'Invalid pickup queue mode.';
         }
-    } else {
-        $queueMessage = 'Invalid pickup queue mode.';
     }
 }
 
-// Read the current queue mode.
+// Read current queue mode.
 $queueMode = 'Open';
 
 $settingsResult = $conn->query(
@@ -68,21 +97,34 @@ $settingsResult = $conn->query(
 
 if ($settingsResult && $settingsResult->num_rows > 0) {
     $settingsRow = $settingsResult->fetch_assoc();
-    $queueMode = $settingsRow['queue_mode'];
+
+    if (in_array($settingsRow['queue_mode'], $allowedQueueModes, true)) {
+        $queueMode = $settingsRow['queue_mode'];
+    }
+
+    $settingsResult->free();
+} elseif (!$settingsResult) {
+    error_log("Queue settings query failed: " . $conn->error);
 }
 
+// Dashboard count helper.
 function getCount($conn, $sql) {
     $result = $conn->query($sql);
 
     if (!$result) {
+        error_log("Dashboard count query failed: " . $conn->error);
         return 0;
     }
 
     $row = $result->fetch_assoc();
+    $count = (int) ($row['total'] ?? 0);
 
-    return (int) ($row['total'] ?? 0);
+    $result->free();
+
+    return $count;
 }
 
+// Dashboard statistics.
 $productCount = getCount(
     $conn,
     "SELECT COUNT(*) AS total FROM products"
@@ -98,7 +140,7 @@ $feedbackCount = getCount(
     "SELECT COUNT(*) AS total FROM feedback"
 );
 
-// Count unread notifications for the administrator.
+// Count unread administrator notifications.
 $unreadNotificationCount = getCount(
     $conn,
     "SELECT COUNT(*) AS total
@@ -107,18 +149,26 @@ $unreadNotificationCount = getCount(
      AND is_read = 0"
 );
 
+// Count available products.
 $availableCount = getCount(
     $conn,
-    "SELECT COUNT(*) AS total FROM products
+    "SELECT COUNT(*) AS total
+     FROM products
      WHERE availability = 'Available'"
 );
 
+// Product inventory.
 $products = $conn->query(
     "SELECT id, product_name, price, availability
      FROM products
      ORDER BY id DESC"
 );
 
+if (!$products) {
+    error_log("Product query failed: " . $conn->error);
+}
+
+// Recent orders.
 $orders = $conn->query(
     "SELECT o.id, o.user_id, o.total_amount,
             o.payment_method, o.payment_status, o.order_status
@@ -127,6 +177,11 @@ $orders = $conn->query(
      LIMIT 10"
 );
 
+if (!$orders) {
+    error_log("Orders query failed: " . $conn->error);
+}
+
+// Recent feedback.
 $feedback = $conn->query(
     "SELECT f.id, f.user_id, f.order_id, f.food_rating,
             f.service_rating, f.comments, f.created_at
@@ -135,9 +190,11 @@ $feedback = $conn->query(
      LIMIT 10"
 );
 
-$conn->close();
+if (!$feedback) {
+    error_log("Feedback query failed: " . $conn->error);
+}
 
-$adminName = $_SESSION['full_name'] ?? 'Administrator';
+$conn->close();
 ?>
 
 <!DOCTYPE html>
@@ -355,6 +412,7 @@ $adminName = $_SESSION['full_name'] ?? 'Administrator';
             background: #eaf5e8;
             color: #1d642d;
             border-radius: 6px;
+            line-height: 1.5;
         }
 
         footer {
@@ -409,7 +467,7 @@ $adminName = $_SESSION['full_name'] ?? 'Administrator';
 <main class="container">
 
     <div class="welcome">
-        <h2>Welcome, <?= htmlspecialchars($adminName) ?>!</h2>
+        <h2>Welcome, <?= e($adminName) ?>!</h2>
         <p>Manage and monitor your system information below.</p>
     </div>
 
@@ -425,7 +483,9 @@ $adminName = $_SESSION['full_name'] ?? 'Administrator';
         <a href="logout.php">Logout</a>
     </nav>
 
+    <!-- Dashboard Statistics -->
     <div class="cards">
+
         <div class="card">
             <p>Total Products</p>
             <h3><?= $productCount ?></h3>
@@ -445,22 +505,25 @@ $adminName = $_SESSION['full_name'] ?? 'Administrator';
             <p>Customer Feedback</p>
             <h3><?= $feedbackCount ?></h3>
         </div>
+
     </div>
 
     <!-- Pickup Queue Management -->
     <section class="section">
+
         <h2>Pickup Queue Management</h2>
 
         <p>
             Current Queue Mode:
+
             <span class="status <?= $queueMode === 'Open' ? 'available' : 'unavailable' ?>">
-                <?= htmlspecialchars($queueMode) ?>
+                <?= e($queueMode) ?>
             </span>
         </p>
 
         <?php if ($queueMessage !== ''): ?>
             <p class="queue-message">
-                <?= htmlspecialchars($queueMessage) ?>
+                <?= e($queueMessage) ?>
             </p>
         <?php endif; ?>
 
@@ -471,37 +534,51 @@ $adminName = $_SESSION['full_name'] ?? 'Administrator';
         </p>
 
         <form class="queue-form" method="POST" action="admin.php">
-            <label for="queue_mode">Change pickup queue mode:</label>
+
+            <input
+                type="hidden"
+                name="csrf_token"
+                value="<?= e($csrfToken) ?>"
+            >
+
+            <label for="queue_mode">
+                Change pickup queue mode:
+            </label>
 
             <select name="queue_mode" id="queue_mode" required>
-                <option value="Open"
-                    <?= $queueMode === 'Open' ? 'selected' : '' ?>>
+
+                <option value="Open" <?= $queueMode === 'Open' ? 'selected' : '' ?>>
                     Open
                 </option>
 
-                <option value="Full"
-                    <?= $queueMode === 'Full' ? 'selected' : '' ?>>
+                <option value="Full" <?= $queueMode === 'Full' ? 'selected' : '' ?>>
                     Full
                 </option>
 
-                <option value="Closed"
-                    <?= $queueMode === 'Closed' ? 'selected' : '' ?>>
+                <option value="Closed" <?= $queueMode === 'Closed' ? 'selected' : '' ?>>
                     Closed
                 </option>
+
             </select>
 
             <button type="submit" name="save_queue_mode" value="1">
                 Save Queue Mode
             </button>
+
         </form>
+
     </section>
 
+    <!-- Product Inventory -->
     <section class="section">
+
         <h2>Product Inventory</h2>
 
         <?php if ($products && $products->num_rows > 0): ?>
+
             <div class="table-wrap">
                 <table>
+
                     <thead>
                         <tr>
                             <th>ID</th>
@@ -512,36 +589,53 @@ $adminName = $_SESSION['full_name'] ?? 'Administrator';
                     </thead>
 
                     <tbody>
+
                     <?php while ($product = $products->fetch_assoc()): ?>
+
+                        <?php
+                            $isAvailable = $product['availability'] === 'Available';
+                        ?>
+
                         <tr>
                             <td><?= (int) $product['id'] ?></td>
-                            <td><?= htmlspecialchars($product['product_name']) ?></td>
-                            <td>₱<?= number_format((float) $product['price'], 2) ?></td>
-                            <td>
-                                <?php
-                                $isAvailable = $product['availability'] === 'Available';
-                                ?>
 
+                            <td><?= e($product['product_name']) ?></td>
+
+                            <td>
+                                ₱<?= number_format((float) $product['price'], 2) ?>
+                            </td>
+
+                            <td>
                                 <span class="status <?= $isAvailable ? 'available' : 'unavailable' ?>">
-                                    <?= htmlspecialchars($product['availability']) ?>
+                                    <?= e($product['availability']) ?>
                                 </span>
                             </td>
                         </tr>
+
                     <?php endwhile; ?>
+
                     </tbody>
                 </table>
             </div>
+
         <?php else: ?>
+
             <p class="empty">No products have been added yet.</p>
+
         <?php endif; ?>
+
     </section>
 
+    <!-- Recent Customer Orders -->
     <section class="section">
+
         <h2>Recent Customer Orders</h2>
 
         <?php if ($orders && $orders->num_rows > 0): ?>
+
             <div class="table-wrap">
                 <table>
+
                     <thead>
                         <tr>
                             <th>Order ID</th>
@@ -554,30 +648,49 @@ $adminName = $_SESSION['full_name'] ?? 'Administrator';
                     </thead>
 
                     <tbody>
+
                     <?php while ($order = $orders->fetch_assoc()): ?>
+
                         <tr>
                             <td><?= (int) $order['id'] ?></td>
+
                             <td><?= (int) $order['user_id'] ?></td>
-                            <td>₱<?= number_format((float) $order['total_amount'], 2) ?></td>
-                            <td><?= htmlspecialchars($order['payment_method'] ?? '') ?></td>
-                            <td><?= htmlspecialchars($order['payment_status'] ?? '') ?></td>
-                            <td><?= htmlspecialchars($order['order_status'] ?? '') ?></td>
+
+                            <td>
+                                ₱<?= number_format((float) $order['total_amount'], 2) ?>
+                            </td>
+
+                            <td><?= e($order['payment_method'] ?? '') ?></td>
+
+                            <td><?= e($order['payment_status'] ?? '') ?></td>
+
+                            <td><?= e($order['order_status'] ?? '') ?></td>
                         </tr>
+
                     <?php endwhile; ?>
+
                     </tbody>
                 </table>
             </div>
+
         <?php else: ?>
+
             <p class="empty">No customer orders yet.</p>
+
         <?php endif; ?>
+
     </section>
 
+    <!-- Recent Customer Feedback -->
     <section class="section">
+
         <h2>Recent Customer Feedback</h2>
 
         <?php if ($feedback && $feedback->num_rows > 0): ?>
+
             <div class="table-wrap">
                 <table>
+
                     <thead>
                         <tr>
                             <th>Feedback ID</th>
@@ -591,33 +704,47 @@ $adminName = $_SESSION['full_name'] ?? 'Administrator';
                     </thead>
 
                     <tbody>
+
                     <?php while ($item = $feedback->fetch_assoc()): ?>
+
                         <tr>
                             <td><?= (int) $item['id'] ?></td>
+
                             <td>
                                 <?= $item['user_id'] === null
                                     ? '—'
                                     : (int) $item['user_id'] ?>
                             </td>
+
                             <td>
                                 <?= $item['order_id'] === null
                                     ? '—'
                                     : (int) $item['order_id'] ?>
                             </td>
+
                             <td><?= (int) $item['food_rating'] ?>/5</td>
+
                             <td><?= (int) $item['service_rating'] ?>/5</td>
+
                             <td class="comments">
-                                <?= htmlspecialchars($item['comments'] ?? '') ?>
+                                <?= e($item['comments'] ?? '') ?>
                             </td>
-                            <td><?= htmlspecialchars($item['created_at']) ?></td>
+
+                            <td><?= e($item['created_at']) ?></td>
                         </tr>
+
                     <?php endwhile; ?>
+
                     </tbody>
                 </table>
             </div>
+
         <?php else: ?>
+
             <p class="empty">No customer feedback yet.</p>
+
         <?php endif; ?>
+
     </section>
 
 </main>

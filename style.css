@@ -1,0 +1,316 @@
+
+/* Mang Inasal - Check Before You Go */
+
+:root {
+    --mang-green: #27823b;
+    --mang-dark-green: #1d642d;
+    --mang-yellow: #f5c542;
+    --mang-red: #d32f2f;
+    --mang-white: #ffffff;
+    --mang-background: #f6f8f2;
+    --mang-text: #30352f;
+    --mang-gray: #687267;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font-family: Arial, Helvetica, sans-serif;
+    background: var(--mang-background);
+    color: var(--mang-text);
+}
+
+/* Header */
+
+.site-header {
+    display: flex;
+    align-items: center;
+    gap: 15px;
+    padding: 15px 6%;
+    background: var(--mang-green);
+    color: var(--mang-white);
+    border-bottom: 6px solid var(--mang-yellow);
+}
+
+.site-logo {
+    width: 75px;
+    height: 75px;
+    object-fit: contain;
+    background: var(--mang-white);
+    border-radius: 8px;
+    padding: 4px;
+}
+
+.site-title {
+    margin: 0;
+    font-size: 25px;
+}
+
+.site-subtitle {
+    margin: 6px 0 0;
+    font-size: 14px;
+}
+
+.site-header a {
+    color: var(--mang-white);
+}
+
+/* Buttons */
+
+.mang-button {
+    display: inline-block;
+    padding: 11px 18px;
+    border: none;
+    border-radius: 6px;
+    background: var(--mang-green);
+    color: var(--mang-white);
+    font-weight: bold;
+    text-decoration: none;
+    cursor: pointer;
+    transition: background 0.2s ease;
+}
+
+.mang-button:hover {
+    background: var(--mang-dark-green);
+}
+
+/* Cards */
+
+.mang-card {
+    background: var(--mang-white);
+    border: 1px solid #dce6d7;
+    border-radius: 10px;
+    padding: 22px;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.05);
+}
+
+.mang-highlight {
+    border-left: 5px solid var(--mang-yellow);
+}
+
+/* Navigation */
+
+.nav-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin: 20px 0;
+}
+
+.nav-links a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 11px 16px;
+    border-radius: 6px;
+    background: var(--mang-yellow);
+    color: #24351f;
+    text-decoration: none;
+    font-weight: bold;
+    transition: background 0.2s ease;
+}
+
+.nav-links a:hover {
+    background: #e7b72d;
+}
+
+/* Notification Bell */
+
+.notification-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 11px 16px;
+    border: 2px solid var(--mang-yellow);
+    border-radius: 6px;
+    background: var(--mang-green);
+    color: var(--mang-white);
+    text-decoration: none;
+    font-weight: bold;
+    transition: background 0.2s ease;
+}
+
+.nav-links a.notification-link {
+    background: var(--mang-green);
+    color: var(--mang-white);
+}
+
+.notification-link:hover,
+.nav-links a.notification-link:hover {
+    background: var(--mang-dark-green);
+}
+
+.bell-icon {
+    display: inline-block;
+    font-size: 19px;
+    line-height: 1;
+}
+
+/* Red badge showing unread notification count */
+
+.notification-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: 50px;
+    background: var(--mang-red);
+    color: var(--mang-white);
+    font-size: 12px;
+    font-weight: bold;
+    line-height: 1;
+}
+
+/* Notification list */
+
+.notification {
+    background: var(--mang-white);
+    border-left: 5px solid var(--mang-green);
+    padding: 15px;
+    margin-bottom: 12px;
+    border-radius: 6px;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.06);
+}
+
+.notification.unread {
+    background: #fff8e1;
+    border-left-color: var(--mang-red);
+}
+
+.notification .date {
+    color: var(--mang-gray);
+    font-size: 13px;
+    margin-top: 8px;
+}
+
+/* Status labels */
+
+.status {
+    display: inline-block;
+    padding: 5px 9px;
+    border-radius: 5px;
+    font-size: 12px;
+    font-weight: bold;
+}
+
+.available,
+.status-paid,
+.status-completed,
+.status-ready {
+    background: #e0f4e4;
+    color: var(--mang-dark-green);
+}
+
+.unavailable,
+.status-pending,
+.status-processing {
+    background: #fff0d2;
+    color: #795400;
+}
+
+.status-cancelled,
+.status-failed {
+    background: #ffebee;
+    color: #b71c1c;
+}
+
+/* Tables */
+
+.table-wrap {
+    width: 100%;
+    overflow-x: auto;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+th,
+td {
+    padding: 12px;
+    border-bottom: 1px solid #e6eae2;
+    text-align: left;
+    vertical-align: top;
+}
+
+th {
+    background: #eaf5e8;
+    color: var(--mang-dark-green);
+}
+
+.empty {
+    color: var(--mang-gray);
+    padding: 15px 0;
+}
+
+/* Forms */
+
+input,
+select,
+textarea {
+    max-width: 100%;
+    font: inherit;
+}
+
+input,
+select,
+textarea {
+    padding: 10px;
+    border: 1px solid #cbd5c5;
+    border-radius: 6px;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+    outline: 2px solid var(--mang-yellow);
+    border-color: var(--mang-green);
+}
+
+/* Footer */
+
+footer {
+    text-align: center;
+    padding: 20px;
+    color: var(--mang-gray);
+}
+
+/* Mobile layout */
+
+@media (max-width: 600px) {
+    .site-header {
+        padding: 12px 4%;
+        gap: 10px;
+    }
+
+    .site-logo {
+        width: 58px;
+        height: 58px;
+    }
+
+    .site-title {
+        font-size: 19px;
+    }
+
+    .mang-card {
+        padding: 15px;
+    }
+
+    .nav-links a,
+    .notification-link {
+        padding: 10px 12px;
+    }
+
+    table {
+        min-width: 600px;
+    }
+}

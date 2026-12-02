@@ -16,10 +16,15 @@ require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/notification_helper.php';
 
 if (!isset($conn) || !($conn instanceof mysqli)) {
-    die("Database connection failed.");
+    error_log("Manage orders: Database connection is unavailable.");
+    http_response_code(500);
+    exit("Unable to connect to the database.");
 }
 
+mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
 $conn->set_charset("utf8mb4");
+
+date_default_timezone_set('Asia/Manila');
 
 $message = "";
 $messageType = "";
@@ -28,157 +33,224 @@ function escape($value) {
     return htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
 }
 
+// Generate CSRF token.
+if (empty($_SESSION['csrf_token'])) {
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+}
+
+$csrfToken = $_SESSION['csrf_token'];
+
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
-    $order_id = (int)($_POST['order_id'] ?? 0);
-    $order_status = $_POST['order_status'] ?? '';
-    $payment_status = $_POST['payment_status'] ?? '';
-    $queue_status = $_POST['queue_status'] ?? '';
 
-    $allowedOrderStatuses = [
-        'Pending',
-        'Preparing',
-        'Ready',
-        'Completed',
-        'Cancelled'
-    ];
-
-    $allowedPaymentStatuses = [
-        'Pending',
-        'Paid',
-        'Failed',
-        'Refunded'
-    ];
-
-    $allowedQueueStatuses = [
-        'Waiting',
-        'In Progress',
-        'Ready for Pickup',
-        'Completed',
-        'Cancelled'
-    ];
+    $submittedToken = $_POST['csrf_token'] ?? '';
 
     if (
-        $order_id < 1 ||
-        !in_array($order_status, $allowedOrderStatuses, true) ||
-        !in_array($payment_status, $allowedPaymentStatuses, true) ||
-        !in_array($queue_status, $allowedQueueStatuses, true)
+        !is_string($submittedToken) ||
+        !hash_equals($csrfToken, $submittedToken)
     ) {
-        $message = "Invalid order or status selection.";
+        $message = "Invalid or expired request. Please refresh the page and try again.";
         $messageType = "error";
-    } else {
-        // Keep the order status and queue status synchronized.
-        if ($order_status === 'Ready') {
-            $queue_status = 'Ready for Pickup';
-        } elseif ($order_status === 'Completed') {
-            $queue_status = 'Completed';
-        } elseif ($order_status === 'Cancelled') {
-            $queue_status = 'Cancelled';
-        } elseif (
-            in_array($order_status, ['Pending', 'Preparing'], true) &&
-            in_array(
-                $queue_status,
-                ['Ready for Pickup', 'Completed', 'Cancelled'],
-                true
-            )
-        ) {
-            $queue_status = 'Waiting';
-        }
 
-        $oldStmt = $conn->prepare(
-            "SELECT user_id, order_status, payment_status, queue_status
-             FROM orders
-             WHERE id = ?"
+    } else {
+
+        $order_id = filter_var(
+            $_POST['order_id'] ?? null,
+            FILTER_VALIDATE_INT
         );
 
-        $oldStmt->bind_param("i", $order_id);
-        $oldStmt->execute();
+        $order_status = $_POST['order_status'] ?? '';
+        $payment_status = $_POST['payment_status'] ?? '';
+        $queue_status = $_POST['queue_status'] ?? '';
 
-        $oldResult = $oldStmt->get_result();
-        $oldOrder = $oldResult->fetch_assoc();
-        $oldStmt->close();
+        $allowedOrderStatuses = [
+            'Pending',
+            'Preparing',
+            'Ready',
+            'Completed',
+            'Cancelled'
+        ];
 
-        if (!$oldOrder) {
-            $message = "The selected order could not be found.";
+        $allowedPaymentStatuses = [
+            'Pending',
+            'Paid',
+            'Failed',
+            'Refunded'
+        ];
+
+        $allowedQueueStatuses = [
+            'Waiting',
+            'In Progress',
+            'Ready for Pickup',
+            'Completed',
+            'Cancelled'
+        ];
+
+        if (
+            $order_id === false ||
+            $order_id < 1 ||
+            !is_string($order_status) ||
+            !is_string($payment_status) ||
+            !is_string($queue_status) ||
+            !in_array($order_status, $allowedOrderStatuses, true) ||
+            !in_array($payment_status, $allowedPaymentStatuses, true) ||
+            !in_array($queue_status, $allowedQueueStatuses, true)
+        ) {
+            $message = "Invalid order or status selection.";
             $messageType = "error";
+
         } else {
-            $customerId = (int)$oldOrder['user_id'];
-            $oldOrderStatus = (string)$oldOrder['order_status'];
-            $oldPaymentStatus = (string)$oldOrder['payment_status'];
-            $oldQueueStatus = (string)($oldOrder['queue_status'] ?? '');
 
-            $orderStatusChanged =
-                $oldOrderStatus !== $order_status;
+            // Synchronize terminal order statuses with pickup queue status.
+            if ($order_status === 'Ready') {
+                $queue_status = 'Ready for Pickup';
 
-            $paymentStatusChanged =
-                $oldPaymentStatus !== $payment_status;
+            } elseif ($order_status === 'Completed') {
+                $queue_status = 'Completed';
 
-            $queueStatusChanged =
-                $oldQueueStatus !== $queue_status;
+            } elseif ($order_status === 'Cancelled') {
+                $queue_status = 'Cancelled';
 
-            $updateStmt = $conn->prepare(
-                "UPDATE orders
-                 SET order_status = ?,
-                     payment_status = ?,
-                     queue_status = ?
-                 WHERE id = ?"
-            );
+            } elseif (
+                in_array($order_status, ['Pending', 'Preparing'], true) &&
+                in_array(
+                    $queue_status,
+                    ['Ready for Pickup', 'Completed', 'Cancelled'],
+                    true
+                )
+            ) {
+                $queue_status = 'Waiting';
+            }
 
-            $updateStmt->bind_param(
-                "sssi",
-                $order_status,
-                $payment_status,
-                $queue_status,
-                $order_id
-            );
+            try {
 
-            if ($updateStmt->execute()) {
-                $updateStmt->close();
+                $conn->begin_transaction();
+
+                // Lock the selected order while updating it.
+                $oldStmt = $conn->prepare(
+                    "SELECT user_id, order_status, payment_status, queue_status
+                     FROM orders
+                     WHERE id = ?
+                     FOR UPDATE"
+                );
+
+                $oldStmt->bind_param("i", $order_id);
+                $oldStmt->execute();
+
+                $oldResult = $oldStmt->get_result();
+                $oldOrder = $oldResult->fetch_assoc();
+                $oldStmt->close();
+
+                if (!$oldOrder) {
+
+                    $conn->rollback();
+
+                    $message = "The selected order could not be found.";
+                    $messageType = "error";
+
+                } else {
+
+                    $customerId = (int)$oldOrder['user_id'];
+
+                    $oldOrderStatus = (string)$oldOrder['order_status'];
+                    $oldPaymentStatus = (string)$oldOrder['payment_status'];
+                    $oldQueueStatus = (string)($oldOrder['queue_status'] ?? '');
+
+                    $orderStatusChanged =
+                        $oldOrderStatus !== $order_status;
+
+                    $paymentStatusChanged =
+                        $oldPaymentStatus !== $payment_status;
+
+                    $queueStatusChanged =
+                        $oldQueueStatus !== $queue_status;
+
+                    $updateStmt = $conn->prepare(
+                        "UPDATE orders
+                         SET order_status = ?,
+                             payment_status = ?,
+                             queue_status = ?
+                         WHERE id = ?"
+                    );
+
+                    $updateStmt->bind_param(
+                        "sssi",
+                        $order_status,
+                        $payment_status,
+                        $queue_status,
+                        $order_id
+                    );
+
+                    $updateStmt->execute();
+                    $updateStmt->close();
+
+                    $conn->commit();
+
+                    // Send notifications after the order update succeeds.
+                    try {
+
+                        if ($orderStatusChanged) {
+                            createNotification(
+                                $conn,
+                                'customer',
+                                $customerId,
+                                $order_id,
+                                "Your order #{$order_id} status has changed from {$oldOrderStatus} to {$order_status}."
+                            );
+                        }
+
+                        if ($paymentStatusChanged) {
+                            createNotification(
+                                $conn,
+                                'customer',
+                                $customerId,
+                                $order_id,
+                                "The payment status for order #{$order_id} has changed from {$oldPaymentStatus} to {$payment_status}."
+                            );
+                        }
+
+                        if ($queueStatusChanged) {
+
+                            $oldQueueLabel = $oldQueueStatus !== ''
+                                ? $oldQueueStatus
+                                : 'Not updated';
+
+                            createNotification(
+                                $conn,
+                                'customer',
+                                $customerId,
+                                $order_id,
+                                "The pickup queue status for order #{$order_id} has changed from {$oldQueueLabel} to {$queue_status}."
+                            );
+                        }
+
+                    } catch (Throwable $notificationError) {
+
+                        error_log(
+                            "Order notification error: " .
+                            $notificationError->getMessage()
+                        );
+                    }
+
+                    header("Location: manage_orders.php?success=1");
+                    exit();
+                }
+
+            } catch (Throwable $e) {
 
                 try {
-                    if ($orderStatusChanged) {
-                        createNotification(
-                            $conn,
-                            'customer',
-                            $customerId,
-                            $order_id,
-                            "Your order #{$order_id} status has changed from {$oldOrderStatus} to {$order_status}."
-                        );
-                    }
-
-                    if ($paymentStatusChanged) {
-                        createNotification(
-                            $conn,
-                            'customer',
-                            $customerId,
-                            $order_id,
-                            "The payment status for order #{$order_id} has changed from {$oldPaymentStatus} to {$payment_status}."
-                        );
-                    }
-
-                    if ($queueStatusChanged) {
-                        $oldQueueLabel = $oldQueueStatus !== ''
-                            ? $oldQueueStatus
-                            : 'Not updated';
-
-                        createNotification(
-                            $conn,
-                            'customer',
-                            $customerId,
-                            $order_id,
-                            "The pickup queue status for order #{$order_id} has changed from {$oldQueueLabel} to {$queue_status}."
-                        );
-                    }
-                } catch (Throwable $e) {
+                    $conn->rollback();
+                } catch (Throwable $rollbackError) {
                     error_log(
-                        "Order notification error: " . $e->getMessage()
+                        "Order rollback error: " .
+                        $rollbackError->getMessage()
                     );
                 }
 
-                header("Location: manage_orders.php?success=1");
-                exit();
-            } else {
-                $updateStmt->close();
-                $message = "Unable to update the order.";
+                error_log(
+                    "Manage orders update error: " . $e->getMessage()
+                );
+
+                $message = "Unable to update the order. Please try again.";
                 $messageType = "error";
             }
         }
@@ -190,15 +262,24 @@ if (isset($_GET['success'])) {
     $messageType = "success";
 }
 
-$orders = $conn->query(
-    "SELECT id, user_id, total_amount, payment_method,
-            payment_status, order_status, queue_status
-     FROM orders
-     ORDER BY id DESC"
-);
+// Load all customer orders.
+$orders = null;
 
-if (!$orders) {
-    die("Unable to load orders. Please check your orders table.");
+try {
+
+    $orders = $conn->query(
+        "SELECT id, user_id, total_amount, payment_method,
+                payment_status, order_status, queue_status
+         FROM orders
+         ORDER BY id DESC"
+    );
+
+} catch (Throwable $e) {
+
+    error_log("Manage orders loading error: " . $e->getMessage());
+
+    $message = "Unable to load customer orders. Please try again later.";
+    $messageType = "error";
 }
 ?>
 
@@ -377,6 +458,7 @@ button:hover {
     </a>
 
     <section class="panel">
+
         <h2>All Customer Orders</h2>
 
         <?php if ($message !== ''): ?>
@@ -385,9 +467,12 @@ button:hover {
             </div>
         <?php endif; ?>
 
-        <?php if ($orders->num_rows > 0): ?>
+        <?php if ($orders && $orders->num_rows > 0): ?>
+
         <div class="table-wrap">
+
             <table>
+
                 <thead>
                     <tr>
                         <th>Order ID</th>
@@ -402,7 +487,9 @@ button:hover {
                 </thead>
 
                 <tbody>
+
                 <?php while ($order = $orders->fetch_assoc()): ?>
+
                     <?php
                     $currentOrderStatus =
                         (string)($order['order_status'] ?? 'Pending');
@@ -412,117 +499,159 @@ button:hover {
 
                     $currentQueueStatus =
                         (string)($order['queue_status'] ?? 'Waiting');
+
+                    $formId = 'order-form-' . (int)$order['id'];
+
+                    $queueStatuses = [
+                        'Waiting',
+                        'In Progress',
+                        'Ready for Pickup',
+                        'Completed',
+                        'Cancelled'
+                    ];
+
+                    if (
+                        $currentQueueStatus !== '' &&
+                        !in_array(
+                            $currentQueueStatus,
+                            $queueStatuses,
+                            true
+                        )
+                    ) {
+                        $queueStatuses[] = $currentQueueStatus;
+                    }
                     ?>
 
                     <tr>
-                        <form method="POST" action="manage_orders.php">
-                            <td>
-                                <?= (int)$order['id'] ?>
+
+                        <td>
+                            <?= (int)$order['id'] ?>
+
+                            <form
+                                id="<?= escape($formId) ?>"
+                                method="POST"
+                                action="manage_orders.php"
+                            >
                                 <input
                                     type="hidden"
                                     name="order_id"
                                     value="<?= (int)$order['id'] ?>"
                                 >
-                            </td>
 
-                            <td><?= (int)$order['user_id'] ?></td>
+                                <input
+                                    type="hidden"
+                                    name="csrf_token"
+                                    value="<?= escape($csrfToken) ?>"
+                                >
+                            </form>
+                        </td>
 
-                            <td>
-                                ₱<?= number_format(
-                                    (float)$order['total_amount'],
-                                    2
-                                ) ?>
-                            </td>
+                        <td>
+                            <?= (int)$order['user_id'] ?>
+                        </td>
 
-                            <td>
-                                <?= escape(
-                                    $order['payment_method'] ?? ''
-                                ) ?>
-                            </td>
+                        <td>
+                            ₱<?= number_format(
+                                (float)$order['total_amount'],
+                                2
+                            ) ?>
+                        </td>
 
-                            <td>
-                                <select name="payment_status" required>
-                                    <?php foreach (
-                                        ['Pending', 'Paid', 'Failed', 'Refunded']
-                                        as $status
-                                    ): ?>
-                                        <option
-                                            value="<?= escape($status) ?>"
-                                            <?= $currentPaymentStatus === $status
-                                                ? 'selected' : '' ?>
-                                        >
-                                            <?= escape($status) ?>
-                                        </option>
-                                    <?php endforeach; ?>
-                                </select>
-                            </td>
+                        <td>
+                            <?= escape($order['payment_method'] ?? '') ?>
+                        </td>
 
-                            <td>
-                                <select name="order_status" required>
-                                    <?php foreach (
-                                        ['Pending', 'Preparing', 'Ready', 'Completed', 'Cancelled']
-                                        as $status
-                                    ): ?>
-                                        <option
-                                            value="<?= escape($status) ?>"
-                                            <?= $currentOrderStatus === $status
-                                                ? 'selected' : '' ?>
-                                        >
-                                            <?= escape($status) ?>
-                                        </option>
-                                    <?php endforeach; ?>
-                                </select>
-                            </td>
+                        <td>
+                            <select
+                                name="payment_status"
+                                form="<?= escape($formId) ?>"
+                                required
+                            >
+                                <?php foreach (
+                                    ['Pending', 'Paid', 'Failed', 'Refunded']
+                                    as $status
+                                ): ?>
 
-                            <td>
-                                <select name="queue_status" required>
-                                    <?php
-                                    $queueStatuses = [
-                                        'Waiting',
-                                        'In Progress',
-                                        'Ready for Pickup',
-                                        'Completed',
-                                        'Cancelled'
-                                    ];
+                                    <option
+                                        value="<?= escape($status) ?>"
+                                        <?= $currentPaymentStatus === $status
+                                            ? 'selected' : '' ?>
+                                    >
+                                        <?= escape($status) ?>
+                                    </option>
 
-                                    if (
-                                        $currentQueueStatus !== '' &&
-                                        !in_array(
-                                            $currentQueueStatus,
-                                            $queueStatuses,
-                                            true
-                                        )
-                                    ) {
-                                        $queueStatuses[] = $currentQueueStatus;
-                                    }
+                                <?php endforeach; ?>
+                            </select>
+                        </td>
 
-                                    foreach ($queueStatuses as $status):
-                                    ?>
-                                        <option
-                                            value="<?= escape($status) ?>"
-                                            <?= $currentQueueStatus === $status
-                                                ? 'selected' : '' ?>
-                                        >
-                                            <?= escape($status) ?>
-                                        </option>
-                                    <?php endforeach; ?>
-                                </select>
-                            </td>
+                        <td>
+                            <select
+                                name="order_status"
+                                form="<?= escape($formId) ?>"
+                                required
+                            >
+                                <?php foreach (
+                                    ['Pending', 'Preparing', 'Ready', 'Completed', 'Cancelled']
+                                    as $status
+                                ): ?>
 
-                            <td>
-                                <button type="submit">
-                                    Save Changes
-                                </button>
-                            </td>
-                        </form>
+                                    <option
+                                        value="<?= escape($status) ?>"
+                                        <?= $currentOrderStatus === $status
+                                            ? 'selected' : '' ?>
+                                    >
+                                        <?= escape($status) ?>
+                                    </option>
+
+                                <?php endforeach; ?>
+                            </select>
+                        </td>
+
+                        <td>
+                            <select
+                                name="queue_status"
+                                form="<?= escape($formId) ?>"
+                                required
+                            >
+                                <?php foreach ($queueStatuses as $status): ?>
+
+                                    <option
+                                        value="<?= escape($status) ?>"
+                                        <?= $currentQueueStatus === $status
+                                            ? 'selected' : '' ?>
+                                    >
+                                        <?= escape($status) ?>
+                                    </option>
+
+                                <?php endforeach; ?>
+                            </select>
+                        </td>
+
+                        <td>
+                            <button
+                                type="submit"
+                                form="<?= escape($formId) ?>"
+                            >
+                                Save Changes
+                            </button>
+                        </td>
+
                     </tr>
+
                 <?php endwhile; ?>
+
                 </tbody>
+
             </table>
+
         </div>
+
         <?php else: ?>
+
             <p class="empty">There are no customer orders yet.</p>
+
         <?php endif; ?>
+
     </section>
 
 </main>
